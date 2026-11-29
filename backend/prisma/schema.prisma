@@ -1,0 +1,415 @@
+// EduCore ERP — Core multi-tenant schema (Phase 1: foundation)
+// Every tenant-owned table carries `schoolId` (the tenantId) and is indexed on it.
+// Super Admin operates above the tenant boundary (no schoolId scoping).
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ---------------------------------------------------------------------------
+// PLATFORM LEVEL (Super Admin scope — not tenant-scoped)
+// ---------------------------------------------------------------------------
+
+enum PlanTier {
+  TRIAL
+  BASIC
+  STANDARD
+  PREMIUM
+}
+
+enum SchoolStatus {
+  ACTIVE
+  SUSPENDED
+  EXPIRED
+  PENDING
+}
+
+model School {
+  id          String       @id @default(cuid())
+  name        String
+  subdomain   String       @unique
+  logoUrl     String?
+  phone       String?
+  email       String?
+  address     String?
+  plan        PlanTier     @default(TRIAL)
+  status      SchoolStatus @default(PENDING)
+  planExpiry  DateTime?
+  storageMb   Int          @default(500)
+  createdAt   DateTime     @default(now())
+  updatedAt   DateTime     @updatedAt
+
+  users             User[]
+  sessions          AcademicSession[]
+  classes           Class[]
+  sections          Section[]
+  students          Student[]
+  teachers          Teacher[]
+  parents           Parent[]
+  attendances       Attendance[]
+  feeStructures     FeeStructure[]
+  feeInvoices       FeeInvoice[]
+  feePayments       FeePayment[]
+  examResults       ExamResult[]
+  notices           Notice[]
+  auditLogs         AuditLog[]
+
+  @@index([status])
+}
+
+// ---------------------------------------------------------------------------
+// IDENTITY / RBAC (tenant-scoped except SUPER_ADMIN users, which have schoolId = null)
+// ---------------------------------------------------------------------------
+
+enum Role {
+  SUPER_ADMIN
+  SCHOOL_ADMIN
+  TEACHER
+  PARENT
+}
+
+model User {
+  id            String   @id @default(cuid())
+  schoolId      String?  // null only for SUPER_ADMIN
+  school        School?  @relation(fields: [schoolId], references: [id], onDelete: Cascade)
+  role          Role
+  fullName      String
+  email         String?
+  username      String
+  passwordHash  String
+  isActive      Boolean  @default(true)
+  lastLoginAt   DateTime?
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  teacherProfile Teacher?
+  parentProfile  Parent?
+  refreshTokens  RefreshToken[]
+  auditLogs      AuditLog[]
+
+  // username must be unique within a tenant (or globally for super admins)
+  @@unique([schoolId, username])
+  @@index([schoolId])
+  @@index([role])
+}
+
+model RefreshToken {
+  id         String   @id @default(cuid())
+  userId     String
+  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  tokenHash  String   @unique
+  revoked    Boolean  @default(false)
+  expiresAt  DateTime
+  createdAt  DateTime @default(now())
+
+  @@index([userId])
+}
+
+model AuditLog {
+  id        String   @id @default(cuid())
+  schoolId  String?
+  school    School?  @relation(fields: [schoolId], references: [id], onDelete: Cascade)
+  userId    String?
+  user      User?    @relation(fields: [userId], references: [id], onDelete: SetNull)
+  action    String
+  entity    String
+  entityId  String?
+  metadata  Json?
+  ipAddress String?
+  createdAt DateTime @default(now())
+
+  @@index([schoolId])
+  @@index([entity, entityId])
+}
+
+// ---------------------------------------------------------------------------
+// ACADEMIC STRUCTURE (tenant-scoped)
+// ---------------------------------------------------------------------------
+
+model AcademicSession {
+  id        String   @id @default(cuid())
+  schoolId  String
+  school    School   @relation(fields: [schoolId], references: [id], onDelete: Cascade)
+  label     String   // e.g. "2026-2027"
+  startDate DateTime
+  endDate   DateTime
+  isActive  Boolean  @default(false)
+  createdAt DateTime @default(now())
+
+  enrollments Enrollment[]
+  invoices    FeeInvoice[]
+  results     ExamResult[]
+
+  @@unique([schoolId, label])
+  @@index([schoolId])
+}
+
+enum SchoolLevel {
+  BEGINNER
+  JUNIOR
+  SENIOR
+}
+
+model Class {
+  id       String      @id @default(cuid())
+  schoolId String
+  school   School      @relation(fields: [schoolId], references: [id], onDelete: Cascade)
+  name     String      // "Class 1" ... "Class 10"
+  level    SchoolLevel
+  order    Int
+
+  sections Section[]
+
+  @@unique([schoolId, name])
+  @@index([schoolId])
+}
+
+model Section {
+  id       String @id @default(cuid())
+  schoolId String
+  school   School @relation(fields: [schoolId], references: [id], onDelete: Cascade)
+  classId  String
+  class    Class  @relation(fields: [classId], references: [id], onDelete: Cascade)
+  name     String // "A", "B", "C", "D"
+
+  enrollments Enrollment[]
+  teacherId   String?
+  teacher     Teacher? @relation(fields: [teacherId], references: [id], onDelete: SetNull)
+
+  @@unique([classId, name])
+  @@index([schoolId])
+}
+
+// ---------------------------------------------------------------------------
+// PEOPLE (tenant-scoped)
+// ---------------------------------------------------------------------------
+
+enum StudentStatus {
+  ACTIVE
+  TRANSFERRED
+  GRADUATED
+  SUSPENDED
+  WITHDRAWN
+}
+
+model Student {
+  id              String        @id @default(cuid())
+  schoolId        String
+  school          School        @relation(fields: [schoolId], references: [id], onDelete: Cascade)
+  fullName        String
+  fatherName      String
+  cnicOrBForm     String?
+  gender          String
+  dateOfBirth     DateTime
+  address         String?
+  phone           String?
+  rollNumber      String
+  admissionDate   DateTime      @default(now())
+  monthlyFee      Decimal       @db.Decimal(10, 2)
+  status          StudentStatus @default(ACTIVE)
+  photoUrl        String?
+  parentId        String?
+  parent          Parent?       @relation(fields: [parentId], references: [id], onDelete: SetNull)
+  createdAt       DateTime      @default(now())
+  updatedAt       DateTime      @updatedAt
+
+  enrollments Enrollment[]
+  attendances Attendance[]
+  invoices    FeeInvoice[]
+  results     ExamResult[]
+
+  @@unique([schoolId, rollNumber])
+  @@index([schoolId])
+  @@index([schoolId, status])
+}
+
+// A student's placement in a class/section for a given academic session
+model Enrollment {
+  id         String          @id @default(cuid())
+  studentId  String
+  student    Student         @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  sessionId  String
+  session    AcademicSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  sectionId  String
+  section    Section         @relation(fields: [sectionId], references: [id], onDelete: Cascade)
+  createdAt  DateTime        @default(now())
+
+  @@unique([studentId, sessionId])
+  @@index([sessionId])
+  @@index([sectionId])
+}
+
+model Teacher {
+  id            String   @id @default(cuid())
+  schoolId      String
+  school        School   @relation(fields: [schoolId], references: [id], onDelete: Cascade)
+  userId        String   @unique
+  user          User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  fullName      String
+  phone         String?
+  address       String?
+  qualification String?
+  salary        Decimal? @db.Decimal(10, 2)
+  joiningDate   DateTime @default(now())
+
+  sections    Section[]
+  attendances Attendance[]
+
+  @@index([schoolId])
+}
+
+model Parent {
+  id       String  @id @default(cuid())
+  schoolId String
+  school   School  @relation(fields: [schoolId], references: [id], onDelete: Cascade)
+  userId   String  @unique
+  user     User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  fullName String
+  phone    String?
+  address  String?
+
+  children Student[]
+
+  @@index([schoolId])
+}
+
+// ---------------------------------------------------------------------------
+// ATTENDANCE (tenant-scoped)
+// ---------------------------------------------------------------------------
+
+enum AttendanceStatus {
+  PRESENT
+  ABSENT
+  LEAVE
+  LATE
+}
+
+model Attendance {
+  id         String           @id @default(cuid())
+  schoolId   String
+  school     School           @relation(fields: [schoolId], references: [id], onDelete: Cascade)
+  date       DateTime
+  status     AttendanceStatus
+  studentId  String?
+  student    Student?         @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  teacherId  String?
+  teacher    Teacher?         @relation(fields: [teacherId], references: [id], onDelete: Cascade)
+  markedById String
+  createdAt  DateTime         @default(now())
+
+  @@index([schoolId, date])
+  @@index([studentId, date])
+  @@index([teacherId, date])
+}
+
+// ---------------------------------------------------------------------------
+// FEES (tenant-scoped)
+// ---------------------------------------------------------------------------
+
+model FeeStructure {
+  id        String   @id @default(cuid())
+  schoolId  String
+  school    School   @relation(fields: [schoolId], references: [id], onDelete: Cascade)
+  name      String   // e.g. "Class 5 - Standard"
+  amount    Decimal  @db.Decimal(10, 2)
+  createdAt DateTime @default(now())
+
+  @@index([schoolId])
+}
+
+enum InvoiceStatus {
+  PENDING
+  PARTIALLY_PAID
+  PAID
+  OVERDUE
+}
+
+model FeeInvoice {
+  id           String          @id @default(cuid())
+  schoolId     String
+  school       School          @relation(fields: [schoolId], references: [id], onDelete: Cascade)
+  studentId    String
+  student      Student         @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  sessionId    String
+  session      AcademicSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  month        Int             // 1-12
+  year         Int
+  amountDue    Decimal         @db.Decimal(10, 2)
+  discount     Decimal         @default(0) @db.Decimal(10, 2)
+  lateFine     Decimal         @default(0) @db.Decimal(10, 2)
+  amountPaid   Decimal         @default(0) @db.Decimal(10, 2)
+  status       InvoiceStatus   @default(PENDING)
+  dueDate      DateTime
+  createdAt    DateTime        @default(now())
+
+  payments FeePayment[]
+
+  @@unique([studentId, sessionId, month, year])
+  @@index([schoolId, status])
+}
+
+model FeePayment {
+  id            String     @id @default(cuid())
+  schoolId      String
+  school        School     @relation(fields: [schoolId], references: [id], onDelete: Cascade)
+  invoiceId     String
+  invoice       FeeInvoice @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
+  amount        Decimal    @db.Decimal(10, 2)
+  receiptNumber String     @unique
+  paidAt        DateTime   @default(now())
+  paidVia       String     @default("CASH")
+
+  @@index([schoolId])
+  @@index([invoiceId])
+}
+
+// ---------------------------------------------------------------------------
+// EXAMS & RESULTS (tenant-scoped)
+// ---------------------------------------------------------------------------
+
+model ExamResult {
+  id          String          @id @default(cuid())
+  schoolId    String
+  school      School          @relation(fields: [schoolId], references: [id], onDelete: Cascade)
+  studentId   String
+  student     Student         @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  sessionId   String
+  session     AcademicSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  examName    String
+  subject     String
+  marksObt    Decimal         @db.Decimal(6, 2)
+  marksTotal  Decimal         @db.Decimal(6, 2)
+  createdAt   DateTime        @default(now())
+
+  @@index([schoolId])
+  @@index([studentId, sessionId])
+}
+
+// ---------------------------------------------------------------------------
+// NOTICES (tenant-scoped)
+// ---------------------------------------------------------------------------
+
+enum NoticeAudience {
+  STUDENTS
+  TEACHERS
+  PARENTS
+  ALL
+}
+
+model Notice {
+  id        String         @id @default(cuid())
+  schoolId  String
+  school    School         @relation(fields: [schoolId], references: [id], onDelete: Cascade)
+  title     String
+  body      String
+  audience  NoticeAudience @default(ALL)
+  isUrgent  Boolean        @default(false)
+  createdAt DateTime       @default(now())
+
+  @@index([schoolId, audience])
+}
